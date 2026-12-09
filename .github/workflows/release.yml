@@ -37,9 +37,12 @@ on:
       - '[0-9]+.[0-9]+.x'
   workflow_dispatch:
 
+# Runs for a branch go one at a time. `queue: max` keeps every waiting run: the default keeps only the newest, and a
+# run for an older push that joins last would replace the run for a merged release pull request.
 concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -154,6 +157,12 @@ jobs:
         run: |
           set -euo pipefail
           if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            # A retry finds its own tag. A tag on another commit is another branch's release of the same version:
+            # this one is not published, and the next run moves the release pull request to a free version.
+            if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$SHA" ]; then
+              echo "::error::$TAG is already released from another commit, so $SHA is not published under it."
+              exit 1
+            fi
             echo "⏭️ $TAG already exists."
           else
             git tag "$TAG" "$SHA"
@@ -169,6 +178,9 @@ jobs:
             echo "⏭️ $TAG already has a GitHub release."
             exit 0
           fi
+          # The release tooling from this workflow's revision: a version set before it existed has none at its commit.
+          # The CHANGELOG stays the released commit's.
+          git checkout "$GITHUB_SHA" -- .github/scripts/release.mjs .github/release.json
           node .github/scripts/release.mjs notes "$VERSION" > "$RUNNER_TEMP/notes.md"
           # Decided now, inside the publish slot, from the tags as they are: another branch may have released since.
           git fetch --tags --force origin

@@ -267,15 +267,30 @@ function onOwnLine(tag) {
   return ownLine.has(git('rev-list', '-n', '1', tag));
 }
 
-// The tag the next release is worked out from. On a prerelease branch it is the last release on that branch, not a
-// stable version the branch took from main: `next` has not had the changes up to that version yet. Otherwise it is
-// the tag of the current version, or the newest tag in the branch's history.
+// The tag the next release is worked out from. On a prerelease branch it is the last release on that branch's own
+// line, not a stable version the branch took from main: `next` has not had the changes up to that version yet. When
+// a prerelease becomes stable, it is the previous stable release. Otherwise it is the tag of the current version, or
+// the newest tag in the branch's history.
 export function baselineTag(version, preid = null) {
+  const merged = tagsOf({merged: true});
   if (preid) {
-    const own = tagsOf({merged: true}).find(
-      (entry) => parseVersion(entry.version).pre?.id === preid && onOwnLine(entry.tag),
-    );
+    const own = merged.find((entry) => parseVersion(entry.version).pre?.id === preid && onOwnLine(entry.tag));
     if (own) return own.tag;
+    // Before its first prerelease: the release the branch holds. A stable release the sync brought from main is
+    // already out, so it does not count again; changes made only on the branch are not in that tag and still count.
+    const held = tagOf(version);
+    if (tagExists(held) && tagInHistory(held)) return held;
+    // Otherwise the release the branch started from, so a fix the sync brings from main counts.
+    const start = merged.find((entry) => onOwnLine(entry.tag));
+    if (start) return start.tag;
+  }
+  // Leaving a prerelease (next merged into main for a major): the previous stable release, so the stable version's
+  // notes list everything since it, including what the prereleases already shipped.
+  if (!preid && parseVersion(version).pre !== null) {
+    const stable = merged.find(
+      (entry) => parseVersion(entry.version).pre === null && compareVersions(entry.version, version) < 0,
+    );
+    if (stable) return stable.tag;
   }
   const tag = tagOf(version);
   return tagExists(tag) && tagInHistory(tag) ? tag : tagsOf({merged: true})[0]?.tag;
@@ -292,11 +307,10 @@ function commitsSince(since) {
     .filter(Boolean);
 }
 
-// The bot's release and sync pull requests, from its fork (or, before it had one, from this repository). An
-// ordinary pull request from a branch that happens to be called `release/...` still counts.
-function isAutomationPr(pr, repoOwner) {
-  const owner = pr.headRepositoryOwner?.login;
-  if (owner !== BOT_LOGIN && owner !== repoOwner) return false;
+// The bot's release and sync pull requests, from its fork, the same rule the release check uses. An ordinary pull
+// request from a branch that happens to be called `release/...` still counts.
+function isAutomationPr(pr) {
+  if (pr.headRepositoryOwner?.login !== BOT_LOGIN) return false;
   return (
     pr.headRefName === `release/${pr.baseRefName}` ||
     (pr.headRefName === SYNC_BRANCH && pr.baseRefName === NEXT_BRANCH)
@@ -320,8 +334,19 @@ function pullRequestsFor(shas, repo, branch) {
     const data = JSON.parse(gh('api', 'graphql', '-f', `query=${query}`)).data.repository;
     batch.forEach((sha, j) => {
       const nodes = data[`c${j}`]?.associatedPullRequests.nodes ?? [];
-      const merged = nodes.filter((pr) => pr.merged && !isAutomationPr(pr, owner));
-      byCommit.set(sha, merged.find((pr) => pr.baseRefName === branch) ?? merged[0] ?? null);
+      const merged = nodes.filter((pr) => pr.merged && !isAutomationPr(pr));
+      // A commit can belong to several pull requests: a feature merged into next, then the pull request that
+      // brought next into main. The one that sets a bump is the change; a promotion labelled skip-changelog only
+      // carries it.
+      const bumps = (pr) => bumpForLabels(pr.labels.nodes.map((label) => label.name)) !== 'none';
+      byCommit.set(
+        sha,
+        merged.find((pr) => pr.baseRefName === branch && bumps(pr)) ??
+          merged.find(bumps) ??
+          merged.find((pr) => pr.baseRefName === branch) ??
+          merged[0] ??
+          null,
+      );
     });
   }
   return byCommit;
@@ -525,6 +550,20 @@ function tidyChangelog() {
   if (tidied !== text) writeFileSync(CHANGELOG, tidied);
 }
 
+// The CHANGELOG without the entry for a version that another branch released first (pendingPublish). This branch
+// never shipped it, so its changes move to the new version's entry instead of staying listed under that tag.
+function withoutUnshipped(text, current) {
+  const version = fromFileVersion(current);
+  const tag = version && tagOf(version);
+  if (!tag || !tagExists(tag) || tagInHistory(tag)) return text;
+  const lines = text.split('\n');
+  const start = lines.findIndex((line) => line.trim() === `## ${current}`);
+  if (start === -1) return text;
+  const end = lines.findIndex((line, i) => i > start && /^## /.test(line));
+  console.log(`Dropping the ${current} entry: ${tag} was released from another branch.`);
+  return tidy([...lines.slice(0, start), ...(end === -1 ? [] : lines.slice(end))].join('\n'));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Release pull request
 
@@ -552,6 +591,13 @@ function releasePr({branch, repo, dryRun}) {
       gh('pr', 'list', '--repo', repo, '--head', releaseBranch, '--base', branch, '--state', 'open', '--json', 'number,headRepositoryOwner'),
     ).find((pr) => pr.headRepositoryOwner?.login === headOwner)?.number ?? null;
 
+  // The branch tip this job checked out may have a release pull request merged since the publish job looked. Its
+  // version is published by the next run; planning now would count its changes a second time.
+  const unpublished = pendingPublish(branch, process.env.GITHUB_REPOSITORY);
+  if (unpublished.length > 0) {
+    return console.log(`${unpublished[0].tag} is merged but not published yet. The run that publishes it updates the release pull request.`);
+  }
+
   const plan = planRelease({branch, repo});
   if (!plan) {
     const number = dryRun ? null : openPr();
@@ -565,7 +611,7 @@ function releasePr({branch, repo, dryRun}) {
   const notes = releaseNotes(plan, repo);
   git('checkout', '-B', releaseBranch);
   writeVersion(fromFileVersion(plan.version));
-  const existing = existsSync(CHANGELOG) ? readFileSync(CHANGELOG, 'utf8') : '';
+  const existing = withoutUnshipped(existsSync(CHANGELOG) ? readFileSync(CHANGELOG, 'utf8') : '', plan.current);
   writeFileSync(CHANGELOG, `${changelogEntry(plan.version, notes)}${existing ? `\n${existing}` : ''}`);
 
   const major = plan.major;
@@ -604,8 +650,21 @@ function releasePr({branch, repo, dryRun}) {
     console.log(`\n--dry-run: committed to ${releaseBranch} locally. Pull request "${title}":\n\n${body}`);
     return;
   }
-  git('push', '--force', pushTo, `HEAD:refs/heads/${releaseBranch}`);
   const number = openPr();
+  // A run that changes nothing keeps the pull request's commit, and so its approvals: the check counts only
+  // approvals of the current head.
+  let unchanged = false;
+  if (number !== null) {
+    try {
+      git('fetch', '-q', pushTo, `refs/heads/${releaseBranch}`);
+      const same = (rev) => git('rev-parse', `FETCH_HEAD${rev}`) === git('rev-parse', `HEAD${rev}`);
+      unchanged = same('^{tree}') && same('^');
+    } catch {
+      // No branch to compare with: push it.
+    }
+  }
+  if (unchanged) console.log(`#${number} already has these changes on the same base. Keeping its commit.`);
+  else git('push', '--force', pushTo, `HEAD:refs/heads/${releaseBranch}`);
   if (number === null) {
     ensureLabel(repo, NO_RELEASE_LABEL, 'ededed', 'Leave this pull request out of the release notes');
     gh('pr', 'create', '--repo', repo, '--base', branch, '--head', `${headOwner}:${releaseBranch}`, '--title', title, '--body-file', bodyFile, '--label', NO_RELEASE_LABEL);
